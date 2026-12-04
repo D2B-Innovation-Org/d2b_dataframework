@@ -898,4 +898,253 @@ class TestGetAdsCreativesUpdatedSince:
         """Strings or raw timestamps are rejected before calling Meta."""
         with pytest.raises(TypeError, match="updated_since"):
             fb.get_ads_creatives(updated_since=value)
+
+
+# ---------------------------------------------------------------------------
+# get_campaigns
+# ---------------------------------------------------------------------------
+
+
+def _make_campaign(data):
+    campaign = MagicMock()
+    campaign.export_all_data.return_value = data
+    return campaign
+
+
+ACTIVE_CAMPAIGN = {
+    "id": "1001",
+    "name": "per-d2b-habitat_traspaso-meta-conversiones",
+    "status": "ACTIVE",
+    "effective_status": "ACTIVE",
+    "objective": "OUTCOME_LEADS",
+    "created_time": "2026-10-01T10:00:00-0300",
+    "updated_time": "2026-11-01T10:00:00-0300",
+    "start_time": "2026-10-01T10:00:00-0300",
+    "stop_time": "2026-11-30T23:59:59-0300",
+}
+PAUSED_CAMPAIGN = {
+    "id": "1002",
+    "name": "bra-d2b-habitat_apv-meta-alcance",
+    "status": "PAUSED",
+    "effective_status": "PAUSED",
+    "objective": "OUTCOME_AWARENESS",
+    "created_time": "2026-10-05T10:00:00-0300",
+    "updated_time": "2026-11-02T10:00:00-0300",
+    "start_time": "2026-10-05T10:00:00-0300",
+}
+
+
+class TestGetCampaigns:
+    """Tests for Facebook_Marketing.get_campaigns."""
+
+    def test_returns_one_row_per_campaign(self, fb, mock_ad_account) -> None:
+        """Campaigns map to rows with exact CAMPAIGN_COLUMNS order and raw values."""
+        from d2b_data.Facebook_Marketing import CAMPAIGN_COLUMNS, CAMPAIGN_FIELDS
+
+        mock_ad_account.get_campaigns.return_value = [
+            _make_campaign(ACTIVE_CAMPAIGN),
+            _make_campaign(PAUSED_CAMPAIGN),
+        ]
+        df = fb.get_campaigns()
+
+        assert list(df.columns) == CAMPAIGN_COLUMNS
+        assert len(df) == 2
+
+        kwargs = mock_ad_account.get_campaigns.call_args.kwargs
+        assert kwargs["fields"] == CAMPAIGN_FIELDS
+        assert kwargs["params"] == {"limit": 500}
+
+        first = df.iloc[0]
+        assert first["account_id"] == "123456789"
+        assert first["campaign_id"] == "1001"
+        assert first["campaign_name"] == "per-d2b-habitat_traspaso-meta-conversiones"
+        assert first["status"] == "ACTIVE"
+        assert first["effective_status"] == "ACTIVE"
+        assert first["objective"] == "OUTCOME_LEADS"
+        assert first["stop_time"] == "2026-11-30T23:59:59-0300"
+
+    def test_missing_optional_fields_produce_nan(self, fb, mock_ad_account) -> None:
+        """Campaigns without stop_time or other optional fields keep the row."""
+        mock_ad_account.get_campaigns.return_value = [_make_campaign(PAUSED_CAMPAIGN)]
+        df = fb.get_campaigns()
+
+        assert len(df) == 1
+        assert df.iloc[0]["campaign_id"] == "1002"
+        assert df.iloc[0]["status"] == "PAUSED"
+        assert pd.isna(df.iloc[0]["stop_time"])
+
+    def test_account_without_campaigns_returns_empty_with_columns(
+        self, fb, mock_ad_account
+    ) -> None:
+        """No campaigns yields an empty DataFrame that still has CAMPAIGN_COLUMNS."""
+        from d2b_data.Facebook_Marketing import CAMPAIGN_COLUMNS
+
+        mock_ad_account.get_campaigns.return_value = []
+        df = fb.get_campaigns()
+
+        assert df.empty
+        assert list(df.columns) == CAMPAIGN_COLUMNS
+
+    def test_list_of_accounts_concatenates(self, fb, mock_ad_account) -> None:
+        """Each account is queried and the results are concatenated."""
+        mock_ad_account.get_campaigns.side_effect = [
+            [_make_campaign(ACTIVE_CAMPAIGN)],
+            [_make_campaign(PAUSED_CAMPAIGN)],
+        ]
+        df = fb.get_campaigns(["1", "2"])
+
+        assert list(df["account_id"]) == ["1", "2"]
+        assert list(df["campaign_id"]) == ["1001", "1002"]
+        assert mock_ad_account.get_campaigns.call_count == 2
+
+    def test_empty_account_list_returns_empty(self, fb, mock_ad_account) -> None:
+        """An empty account list returns an empty DataFrame without API calls."""
+        from d2b_data.Facebook_Marketing import CAMPAIGN_COLUMNS
+
+        df = fb.get_campaigns([])
+
+        assert df.empty
+        assert list(df.columns) == CAMPAIGN_COLUMNS
+        mock_ad_account.get_campaigns.assert_not_called()
+
+    def test_effective_status_filter_sent_only_when_given(
+        self, fb, mock_ad_account
+    ) -> None:
+        """effective_status is added to params only when the caller passes it."""
+        mock_ad_account.get_campaigns.return_value = []
+        fb.get_campaigns(effective_status=["ACTIVE", "PAUSED"])
+
+        params = mock_ad_account.get_campaigns.call_args.kwargs["params"]
+        assert params["effective_status"] == ["ACTIVE", "PAUSED"]
+
+    @pytest.mark.parametrize("size", [0, -1, "500", 4.5, True, None])
+    def test_invalid_page_size_raises(self, fb, mock_ad_account, size) -> None:
+        """Non-positive or non-integer page_size raises ValueError before any call."""
+        with pytest.raises(ValueError, match="page_size"):
+            fb.get_campaigns(page_size=size)
+        mock_ad_account.get_campaigns.assert_not_called()
+
+    def test_api_error_propagates(self, fb, mock_ad_account) -> None:
+        """Non-retryable errors from Meta propagate immediately."""
+        mock_ad_account.get_campaigns.side_effect = RuntimeError("meta down")
+        with pytest.raises(RuntimeError, match="meta down"):
+            fb.get_campaigns()
+
+
+class TestGetCampaignsPageShrink:
+    """Tests for the adaptive page size of get_campaigns."""
+
+    def test_first_page_too_big_retries_with_half_limit(
+        self, fb, mock_ad_account
+    ) -> None:
+        """A size error on the first page retries get_campaigns with limit halved."""
+        mock_ad_account.get_campaigns.side_effect = [
+            _meta_error(TOO_MUCH_DATA),
+            [_make_campaign(ACTIVE_CAMPAIGN)],
+        ]
+        df = fb.get_campaigns()
+
+        assert len(df) == 1
+        calls = mock_ad_account.get_campaigns.call_args_list
+        assert [c.kwargs["params"]["limit"] for c in calls] == [500, 250]
+
+    def test_later_page_too_big_keeps_rows_and_resumes(
+        self, fb, mock_ad_account
+    ) -> None:
+        """A size error mid-pagination halves the cursor limit and keeps prior rows."""
+        cursor = _FlakyCursor(
+            [_make_campaign(ACTIVE_CAMPAIGN)],
+            [_make_campaign(PAUSED_CAMPAIGN)],
+            _meta_error(TOO_MUCH_DATA),
+        )
+        mock_ad_account.get_campaigns.return_value = cursor
+        df = fb.get_campaigns()
+
+        assert list(df["campaign_id"]) == ["1001", "1002"]
+        assert cursor.params == {"limit": 250, "after": "page2"}
+        assert cursor.limits_requested == [500, 500, 250]
+
+    def test_meta_timeout_subcode_99_retries_with_half_limit(
+        self, fb, mock_ad_account
+    ) -> None:
+        """Code 1 subcode 99 ("unknown error", Meta's timeout) also shrinks the page."""
+        mock_ad_account.get_campaigns.side_effect = [
+            _meta_error("An unknown error occurred", 1, 500, subcode=99),
+            [_make_campaign(ACTIVE_CAMPAIGN)],
+        ]
+        df = fb.get_campaigns()
+
+        assert len(df) == 1
+        calls = mock_ad_account.get_campaigns.call_args_list
+        assert [c.kwargs["params"]["limit"] for c in calls] == [500, 250]
+
+    def test_other_meta_error_is_not_retried(self, fb, mock_ad_account) -> None:
+        """Errors that are not about response size propagate immediately."""
+        from facebook_business.exceptions import FacebookRequestError
+
+        mock_ad_account.get_campaigns.side_effect = _meta_error(
+            "Invalid parameter", 100, 400
+        )
+        with pytest.raises(FacebookRequestError):
+            fb.get_campaigns()
+        assert mock_ad_account.get_campaigns.call_count == 1
+
+
+class TestGetCampaignsUpdatedSince:
+    """Tests for the incremental updated_since filter of get_campaigns."""
+
+    def test_no_filter_by_default(self, fb, mock_ad_account) -> None:
+        """Without updated_since no filtering is sent."""
+        mock_ad_account.get_campaigns.return_value = []
+        fb.get_campaigns()
+
+        params = mock_ad_account.get_campaigns.call_args.kwargs["params"]
+        assert "filtering" not in params
+
+    def test_aware_datetime_becomes_unix_filter(self, fb, mock_ad_account) -> None:
+        """An aware datetime is sent as a GREATER_THAN unix timestamp."""
+        from datetime import datetime, timedelta, timezone
+
+        mock_ad_account.get_campaigns.return_value = []
+        santiago = timezone(timedelta(hours=-3))
+        fb.get_campaigns(updated_since=datetime(2026, 11, 5, 9, 0, tzinfo=santiago))
+
+        params = mock_ad_account.get_campaigns.call_args.kwargs["params"]
+        assert params["filtering"] == [
+            {
+                "field": "updated_time",
+                "operator": "GREATER_THAN",
+                "value": 1793880000,
+            }
+        ]
+
+    def test_naive_datetime_is_treated_as_utc(self, fb, mock_ad_account) -> None:
+        """A naive datetime is read as UTC."""
+        from datetime import datetime
+
+        mock_ad_account.get_campaigns.return_value = []
+        fb.get_campaigns(updated_since=datetime(2026, 11, 5, 12, 0))
+
+        params = mock_ad_account.get_campaigns.call_args.kwargs["params"]
+        assert params["filtering"][0]["value"] == 1793880000
+
+    def test_filter_combines_with_effective_status(self, fb, mock_ad_account) -> None:
+        """updated_since and effective_status can be used together."""
+        from datetime import datetime, timezone
+
+        mock_ad_account.get_campaigns.return_value = []
+        fb.get_campaigns(
+            effective_status=["ACTIVE"],
+            updated_since=datetime(2026, 11, 5, 12, 0, tzinfo=timezone.utc),
+        )
+
+        params = mock_ad_account.get_campaigns.call_args.kwargs["params"]
+        assert params["effective_status"] == ["ACTIVE"]
+        assert params["filtering"][0]["field"] == "updated_time"
+
+    @pytest.mark.parametrize("value", ["2026-11-05", 1793880000, "ayer"])
+    def test_non_datetime_raises(self, fb, mock_ad_account, value) -> None:
+        """Strings or raw timestamps are rejected before calling Meta."""
+        with pytest.raises(TypeError, match="updated_since"):
+            fb.get_campaigns(updated_since=value)
         mock_ad_account.get_ads.assert_not_called()

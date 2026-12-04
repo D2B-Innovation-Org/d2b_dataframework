@@ -29,6 +29,32 @@ CREATIVE_COLUMNS = [
     "effective_instagram_media_id",
     "instagram_permalink_url",
 ]
+
+# Columnas de get_campaigns, en orden. Se usan también para el DataFrame vacío
+# y así el esquema de la tabla de destino no depende de si la cuenta tiene campañas.
+CAMPAIGN_COLUMNS = [
+    "account_id",
+    "campaign_id",
+    "campaign_name",
+    "status",
+    "effective_status",
+    "objective",
+    "created_time",
+    "updated_time",
+    "start_time",
+    "stop_time",
+]
+CAMPAIGN_FIELDS = [
+    "id",
+    "name",
+    "status",
+    "effective_status",
+    "objective",
+    "created_time",
+    "updated_time",
+    "start_time",
+    "stop_time",
+]
 # Piso al achicar la página cuando Meta responde que la respuesta es muy grande.
 MIN_ADS_PAGE_SIZE = 25
 CREATIVE_FIELDS = [
@@ -41,6 +67,32 @@ CREATIVE_FIELDS = [
     "effective_object_story_id",
     "effective_instagram_media_id",
     "instagram_permalink_url",
+]
+
+# Columnas de get_campaigns, en orden. Se usan también para el DataFrame vacío
+# y así el esquema de la tabla de destino no depende de si la cuenta tiene campañas.
+CAMPAIGN_COLUMNS = [
+    "account_id",
+    "campaign_id",
+    "campaign_name",
+    "status",
+    "effective_status",
+    "objective",
+    "created_time",
+    "updated_time",
+    "start_time",
+    "stop_time",
+]
+CAMPAIGN_FIELDS = [
+    "id",
+    "name",
+    "status",
+    "effective_status",
+    "objective",
+    "created_time",
+    "updated_time",
+    "start_time",
+    "stop_time",
 ]
 
 
@@ -520,6 +572,129 @@ class Facebook_Marketing:
                 "effective_instagram_media_id"
             ),
             "instagram_permalink_url": creative.get("instagram_permalink_url"),
+        }
+
+    def get_campaigns(
+        self,
+        id_account: str | int | list | None = None,
+        effective_status: list[str] | None = None,
+        page_size: int = 500,
+        updated_since: datetime | None = None,
+    ) -> pd.DataFrame:
+        """Lista las campañas de una cuenta con su estado y metadatos crudos.
+
+        Insights no devuelve el estado de la campaña (status / effective_status),
+        por eso se consulta el edge /act_{id}/campaigns por separado. No usa el
+        límite de Ads Insights.
+
+        Args:
+            id_account: ID de la cuenta sin el prefijo 'act_', o una lista de IDs.
+                Si es None se usa la cuenta del constructor.
+            effective_status: Estados de campaña a incluir, por ejemplo
+                ['ACTIVE', 'PAUSED', 'ARCHIVED']. Si es None se usa el filtro por
+                defecto de Meta.
+            page_size: Campañas por página. Por defecto 500.
+            updated_since: Si se indica, solo trae las campañas modificadas después
+                de ese momento (filtro de Meta por updated_time). Un datetime sin
+                zona horaria se interpreta como UTC. Por defecto None, que trae todas.
+
+        Returns:
+            DataFrame con una fila por campaña y las columnas de CAMPAIGN_COLUMNS.
+
+        Raises:
+            ValueError: Si page_size no es un entero positivo.
+            TypeError: Si updated_since no es None ni un datetime.
+            FacebookRequestError: Si Meta rechaza la consulta.
+        """
+        if id_account is None:
+            id_account = self.id_account
+        is_valid_page_size = (
+            isinstance(page_size, int)
+            and not isinstance(page_size, bool)
+            and page_size > 0
+        )
+        if not is_valid_page_size:
+            raise ValueError(
+                f"page_size debe ser un entero positivo, llegó {page_size!r}"
+            )
+        if updated_since is not None and not isinstance(updated_since, datetime):
+            raise TypeError(
+                f"updated_since debe ser un datetime o None, llegó {updated_since!r}"
+            )
+
+        if isinstance(id_account, list):
+            frames = [
+                self.get_campaigns(
+                    acc,
+                    effective_status=effective_status,
+                    page_size=page_size,
+                    updated_since=updated_since,
+                )
+                for acc in id_account
+            ]
+            if not frames:
+                return pd.DataFrame(columns=CAMPAIGN_COLUMNS)
+            return pd.concat(frames, ignore_index=True)
+
+        account_id = str(id_account)
+        params: dict = {"limit": page_size}
+        if effective_status:
+            params["effective_status"] = list(effective_status)
+        if updated_since is not None:
+            if updated_since.tzinfo is None:
+                updated_since = updated_since.replace(tzinfo=timezone.utc)
+            # Meta espera el filtro de updated_time como timestamp unix en segundos.
+            params["filtering"] = [
+                {
+                    "field": "updated_time",
+                    "operator": "GREATER_THAN",
+                    "value": int(updated_since.timestamp()),
+                }
+            ]
+
+        self.logger.log(f"get_campaigns | act_{account_id} | inicio")
+        ad_account = AdAccount(f"act_{account_id}", api=self.service)
+
+        while True:
+            try:
+                campaigns = ad_account.get_campaigns(
+                    fields=CAMPAIGN_FIELDS, params=dict(params)
+                )
+                break
+            except FacebookRequestError as error:
+                self._shrink_page_or_raise(error, params, account_id)
+
+        rows = []
+        while True:
+            try:
+                for campaign in campaigns:
+                    rows.append(self._campaign_row(campaign, account_id))
+                break
+            except FacebookRequestError as error:
+                self._shrink_page_or_raise(error, campaigns.params, account_id)
+
+        self.logger.log(f"get_campaigns | act_{account_id} | {len(rows)} campañas")
+        return pd.DataFrame(rows, columns=CAMPAIGN_COLUMNS)
+
+    @staticmethod
+    def _campaign_row(campaign, account_id: str) -> dict:
+        """Aplana una campaña del SDK a una fila con las columnas de CAMPAIGN_COLUMNS."""
+        data = (
+            campaign.export_all_data()
+            if hasattr(campaign, "export_all_data")
+            else campaign
+        )
+        return {
+            "account_id": account_id,
+            "campaign_id": data.get("id"),
+            "campaign_name": data.get("name"),
+            "status": data.get("status"),
+            "effective_status": data.get("effective_status"),
+            "objective": data.get("objective"),
+            "created_time": data.get("created_time"),
+            "updated_time": data.get("updated_time"),
+            "start_time": data.get("start_time"),
+            "stop_time": data.get("stop_time"),
         }
 
     def _unique_actions(self, df):
