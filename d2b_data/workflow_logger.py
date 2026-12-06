@@ -1,8 +1,53 @@
 import logging
+import re
+import sys
 import warnings
-from typing import Any, Optional
+from typing import Any
 
 import requests
+
+DEFAULT_MAX_ALERT_LENGTH = 1000
+_TRUNCATION_SUFFIX = "... (ver logs)"
+_TRACEBACK_HEADER_RE = re.compile(
+    r"^(?:Traceback(?:\s*\([^)]*\))?:|File \"[^\"]+\", line \d+, in )"
+)
+_TRACEBACK_SPLIT_RE = re.compile(
+    r"(?:\r?\n)+\s*(?:Traceback(?:\s*\([^)]*\))?:|File \"[^\"]+\", line \d+, in )[\s\S]*$"
+)
+
+
+def sanitize_alert_message(
+    message: str, max_length: int | None = DEFAULT_MAX_ALERT_LENGTH
+) -> str:
+    """Elimina bloques de traceback y limita el largo del texto enviado al webhook."""
+    text = str(message)
+    match = re.match(r"^(\[[^\]]+\]\s*)?([\s\S]*)$", text)
+    prefix = match.group(1) or "" if match else ""
+    body = match.group(2) if match else text
+
+    if _TRACEBACK_HEADER_RE.match(body.lstrip()):
+        non_empty = [line.strip() for line in body.splitlines() if line.strip()]
+        last_line = non_empty[-1] if non_empty else ""
+        if not last_line or last_line == "NoneType: None":
+            last_line = "Error inesperado (ver traceback en Cloud Logging)"
+        clean = f"{prefix}{last_line}"
+    else:
+        cleaned_body = _TRACEBACK_SPLIT_RE.sub("", body).rstrip()
+        if not cleaned_body:
+            non_empty = [line.strip() for line in body.splitlines() if line.strip()]
+            last_line = non_empty[-1] if non_empty else ""
+            if not last_line or last_line == "NoneType: None":
+                last_line = "Error inesperado (ver traceback en Cloud Logging)"
+            clean = f"{prefix}{last_line}"
+        else:
+            clean = f"{prefix}{cleaned_body}"
+
+    if max_length is not None and len(clean) > max_length:
+        if max_length <= len(_TRUNCATION_SUFFIX):
+            return clean[:max_length]
+        return clean[: max_length - len(_TRUNCATION_SUFFIX)].rstrip() + _TRUNCATION_SUFFIX
+
+    return clean
 
 
 def resolve_logger(logger: Any, verbose_logger: Any, owner: str) -> Any:
@@ -53,13 +98,17 @@ class WorkflowLogger:
         workflow_name: str = "unknown",
         active: bool = True,
         alerts_enabled: bool = True,
-        webhook_url: Optional[str] = None,
+        webhook_url: str | None = None,
         level: int = logging.INFO,
+        traceback: bool = True,
+        max_alert_length: int | None = DEFAULT_MAX_ALERT_LENGTH,
     ) -> None:
         self.workflow_name = workflow_name
         self.active = active
         self.alerts_enabled = alerts_enabled
         self.webhook_url = webhook_url
+        self.traceback = traceback
+        self.max_alert_length = max_alert_length
 
         # Logger privado, fuera del registro global de logging. Con
         # getLogger(name) todas las instancias con el mismo nombre compartían
@@ -118,41 +167,49 @@ class WorkflowLogger:
         if self.active:
             self.logger.warning(message)
 
+    def _resolve_exc_info(self, exc_info: bool | None) -> bool:
+        """Adjunta traceback solo si fue pedido o si hay una excepción activa."""
+        if exc_info is not None:
+            return exc_info
+        return bool(self.traceback and sys.exc_info()[0] is not None)
+
     def error(
         self,
         message: str,
         *,
-        exc_info: bool = False,
+        exc_info: bool | None = None,
     ) -> None:
         if self.active:
-            self.logger.error(message, exc_info=exc_info)
+            self.logger.error(message, exc_info=self._resolve_exc_info(exc_info))
 
     def critical(
         self,
         message: str,
         *,
-        exc_info: bool = False,
+        exc_info: bool | None = None,
         send_alert: bool = True,
-        current_workflow_name: Optional[str] = None,
+        current_workflow_name: str | None = None,
     ) -> None:
         """Registra un error crítico y, si corresponde, envía la alerta.
 
         Args:
             message: Texto del error.
             exc_info: Si es True, adjunta el traceback de la excepción activa.
+                Si es None, sigue la configuración `self.traceback` cuando
+                existe una excepción activa en el contexto.
             send_alert: Si es False, no envía la alerta en esta llamada.
             current_workflow_name: Nombre a usar en la alerta en vez del
                 workflow_name de la instancia. Mantiene la firma de
                 Verbose.critical para que las clases existentes funcionen.
         """
         if self.active:
-            self.logger.critical(message, exc_info=exc_info)
+            self.logger.critical(message, exc_info=self._resolve_exc_info(exc_info))
 
         if self.alerts_enabled and send_alert:
             self._send_alert(message, current_workflow_name)
 
     def _send_alert(
-        self, message: str, workflow_name: Optional[str] = None
+        self, message: str, workflow_name: str | None = None
     ) -> None:
         if not self.webhook_url:
             self.logger.warning(
@@ -160,8 +217,11 @@ class WorkflowLogger:
             )
             return
 
+        clean_message = sanitize_alert_message(
+            message, max_length=self.max_alert_length
+        )
         payload = {
-            "message": f"[{workflow_name or self.workflow_name}] {message}",
+            "message": f"[{workflow_name or self.workflow_name}] {clean_message}",
         }
 
         try:

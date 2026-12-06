@@ -4,8 +4,11 @@ from contextlib import contextmanager
 import pytest
 import requests
 
-from d2b_data.workflow_logger import WorkflowLogger
-
+from d2b_data.workflow_logger import (
+    DEFAULT_MAX_ALERT_LENGTH,
+    WorkflowLogger,
+    sanitize_alert_message,
+)
 
 WEBHOOK = "https://example.com/hook"
 
@@ -35,12 +38,14 @@ def build(name="wf-test", **kwargs):
 # Construcción
 # --------------------------------------------------------------------- #
 def test_instance_is_created_with_defaults():
-    """Defaults enable both logging and alerts."""
+    """Defaults enable logging, alerts, traceback on active exceptions, and cap."""
     wf = build()
     assert wf.workflow_name == "wf-test"
     assert wf.active is True
     assert wf.alerts_enabled is True
     assert wf.webhook_url is None
+    assert wf.traceback is True
+    assert wf.max_alert_length == DEFAULT_MAX_ALERT_LENGTH
 
 
 def test_console_handler_is_configured():
@@ -316,3 +321,122 @@ def test_resolve_logger_none_when_neither_given():
     from d2b_data.workflow_logger import resolve_logger
 
     assert resolve_logger(None, None, "X") is None
+
+
+# --------------------------------------------------------------------- #
+# Traceback automático en logs vs sanitización en webhook
+# --------------------------------------------------------------------- #
+class TestTracebackAndSanitization:
+    """Tracebacks belong in Cloud Logging, never in Google Chat webhooks."""
+
+    def test_traceback_true_attaches_exc_info_inside_except(self, caplog, mocker):
+        post = mocker.patch("d2b_data.workflow_logger.requests.post")
+        wf = build("wf-tb", webhook_url=WEBHOOK, traceback=True)
+        with capture(wf, caplog):
+            try:
+                raise ValueError("token expirado")
+            except ValueError as exc:
+                wf.critical(f"Fallo: {exc}")
+
+        crit = next(r for r in caplog.records if r.levelname == "CRITICAL")
+        assert crit.exc_info is not None
+        assert crit.exc_info[0] is ValueError
+        assert post.call_args.kwargs["json"] == {"message": "[wf-tb] Fallo: token expirado"}
+
+    def test_error_attaches_exc_info_when_traceback_true(self, caplog):
+        wf = build("wf-err-tb", alerts_enabled=False, traceback=True)
+        with capture(wf, caplog):
+            try:
+                raise RuntimeError("boom")
+            except RuntimeError as exc:
+                wf.error(f"Error: {exc}")
+
+        err = next(r for r in caplog.records if r.levelname == "ERROR")
+        assert err.exc_info is not None
+        assert err.exc_info[0] is RuntimeError
+
+    def test_traceback_true_outside_except_leaves_exc_info_falsy(self, caplog):
+        wf = build("wf-no-exc", alerts_enabled=False, traceback=True)
+        with capture(wf, caplog):
+            wf.critical("Fallo de validación")
+
+        assert not caplog.records[-1].exc_info
+
+    def test_traceback_false_inside_except_skips_exc_info_unless_explicit(self, caplog):
+        wf = build("wf-tb-off", alerts_enabled=False, traceback=False)
+        with capture(wf, caplog):
+            try:
+                raise RuntimeError("boom")
+            except RuntimeError:
+                wf.critical("sin traceback")
+                wf.critical("con traceback explícito", exc_info=True)
+
+        crits = [r for r in caplog.records if r.levelname == "CRITICAL"]
+        assert not crits[0].exc_info
+        assert isinstance(crits[1].exc_info, tuple)
+
+    def test_explicit_exc_info_false_overrides_traceback_true(self, caplog):
+        wf = build("wf-exc-override", alerts_enabled=False, traceback=True)
+        with capture(wf, caplog):
+            try:
+                raise RuntimeError("boom")
+            except RuntimeError:
+                wf.critical("sin traceback explícito", exc_info=False)
+
+        assert not caplog.records[-1].exc_info
+
+    @pytest.mark.parametrize(
+        "raw_msg,expected_body",
+        [
+            (
+                'Unexpected error: 401\nTraceback (most recent call last):\n  File "main.py", line 10\nValueError: 401',
+                "Unexpected error: 401",
+            ),
+            (
+                'Excepción inesperada: Error\nTraceback:\nTraceback (most recent call last):\n  File "a.py", line 1\nRuntimeError: x',
+                "Excepción inesperada: Error",
+            ),
+            (
+                'main | Error principal: boom\nTraceback (consola):\nTraceback (most recent call last):\n  File "a.py", line 1\nValueError: boom',
+                "main | Error principal: boom",
+            ),
+            (
+                'Traceback (most recent call last):\n  File "main.py", line 10\nValueError: bad token\n',
+                "ValueError: bad token",
+            ),
+        ],
+    )
+    def test_send_alert_strips_embedded_tracebacks(
+        self, raw_msg, expected_body, caplog, mocker
+    ):
+        post = mocker.patch("d2b_data.workflow_logger.requests.post")
+        wf = build("wf-clean", webhook_url=WEBHOOK)
+        with capture(wf, caplog):
+            wf.critical(raw_msg)
+
+        assert caplog.records[0].message == raw_msg
+        assert post.call_args.kwargs["json"] == {"message": f"[wf-clean] {expected_body}"}
+
+    def test_send_alert_truncates_long_messages(self, mocker):
+        post = mocker.patch("d2b_data.workflow_logger.requests.post")
+        wf = build("wf-cap", webhook_url=WEBHOOK, max_alert_length=50)
+        wf.critical("X" * 120)
+
+        sent = post.call_args.kwargs["json"]["message"]
+        body = sent.removeprefix("[wf-cap] ")
+        assert len(body) <= 50
+        assert body.endswith("... (ver logs)")
+
+    def test_max_alert_length_none_does_not_truncate(self, mocker):
+        post = mocker.patch("d2b_data.workflow_logger.requests.post")
+        wf = build("wf-nocap", webhook_url=WEBHOOK, max_alert_length=None)
+        long_msg = "Y" * 1500
+        wf.critical(long_msg)
+
+        assert post.call_args.kwargs["json"] == {"message": f"[wf-nocap] {long_msg}"}
+
+    def test_sanitize_alert_message_none_traceback_fallback(self):
+        assert "Error inesperado" in sanitize_alert_message("Traceback (most recent call last):\nNoneType: None\n")
+        assert sanitize_alert_message('\n  File "a.py", line 1, in main\nKeyError: "x"') == 'KeyError: "x"'
+        assert "Error inesperado" in sanitize_alert_message('\n  File "a.py", line 1, in main\nNoneType: None')
+        assert sanitize_alert_message("ABCDEFG", max_length=4) == "ABCD"
