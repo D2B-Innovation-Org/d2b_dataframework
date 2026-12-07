@@ -265,3 +265,22 @@ def test_works_with_real_workflow_logger():
     )
     assert guard.already_loaded("facebook", TARGET, ["1"], SINCE, UNTIL, now=NOW) is False
     assert guard.record(**record_kwargs()) is False
+
+
+def test_record_redacts_secrets_before_writing_to_bigquery(monkeypatch):
+    """LoadGuard.record scrubs secrets from error before insert_rows_json."""
+    secret = "guard_secret_token_abcdef12345"
+    monkeypatch.setenv("TIKTOK_ADS_TOKEN", secret)
+
+    guard, client, _ = build()
+    ok = guard.record(
+        **record_kwargs(
+            status="error",
+            error=f"TikTokMarketingError: in header value: '{secret}\\n'",
+        )
+    )
+
+    assert ok is True
+    row = client.insert_rows_json.call_args.args[1][0]
+    assert secret not in row["error"]
+    assert "[REDACTED]" in row["error"]

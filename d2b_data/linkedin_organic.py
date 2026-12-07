@@ -31,6 +31,7 @@ from urllib.parse import quote
 
 import pandas as pd
 import requests
+from d2b_data.redaction import redact_secrets, register_secret
 from d2b_data.workflow_logger import resolve_logger
 
 API_BASE = "https://api.linkedin.com/rest"
@@ -171,7 +172,10 @@ class LinkedinOrganic:
             self.logger.log("Token file is missing 'access_token' field.")
             return None
 
-        self.token = data["access_token"]
+        raw_token = data["access_token"]
+        register_secret(raw_token)
+        self.token = raw_token.strip() if isinstance(raw_token, str) else raw_token
+        register_secret(self.token)
         return data
 
     def _set_headers(self) -> None:
@@ -179,6 +183,11 @@ class LinkedinOrganic:
         if not self.token:
             self.logger.critical("Cannot set headers: access token is missing.")
             return
+
+        if isinstance(self.token, str):
+            register_secret(self.token)
+            self.token = self.token.strip()
+            register_secret(self.token)
 
         self.headers = {
             "Authorization": f"Bearer {self.token}",
@@ -220,7 +229,9 @@ class LinkedinOrganic:
             )
             resp.raise_for_status()
         except requests.exceptions.RequestException as exc:
-            self.logger.critical(f"Token refresh failed: {exc}")
+            self.logger.critical(
+                f"Token refresh failed: {redact_secrets(exc, extra_secrets=(client_secret, data.get('refresh_token')))}"
+            )
             return False
 
         new = resp.json()
@@ -228,7 +239,10 @@ class LinkedinOrganic:
         with open(self.token_path, "w") as fh:
             json.dump(new, fh)
 
-        self.token = new["access_token"]
+        raw_token = new["access_token"]
+        register_secret(raw_token)
+        self.token = raw_token.strip() if isinstance(raw_token, str) else raw_token
+        register_secret(self.token)
         self._set_headers()
         self.logger.log("Access token refreshed and saved.")
         return True

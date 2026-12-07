@@ -4,6 +4,25 @@ from typing import Any, Optional
 
 import requests
 
+from d2b_data.redaction import redact_secrets, register_secret
+
+
+class _RedactingFormatter(logging.Formatter):
+    """Formateador que sanitiza mensajes y tracebacks antes de emitir logs."""
+
+    def __init__(
+        self,
+        fmt: str,
+        datefmt: str,
+        webhook_url: Optional[str] = None,
+    ) -> None:
+        super().__init__(fmt=fmt, datefmt=datefmt)
+        self._webhook_url = webhook_url
+
+    def format(self, record: logging.LogRecord) -> str:
+        formatted = super().format(record)
+        return redact_secrets(formatted, extra_secrets=(self._webhook_url,))
+
 
 def resolve_logger(logger: Any, verbose_logger: Any, owner: str) -> Any:
     """Elige el logger entre el parámetro nuevo y el alias obsoleto.
@@ -59,7 +78,9 @@ class WorkflowLogger:
         self.workflow_name = workflow_name
         self.active = active
         self.alerts_enabled = alerts_enabled
-        self.webhook_url = webhook_url
+        self.webhook_url = webhook_url.strip() if isinstance(webhook_url, str) else webhook_url
+        if self.webhook_url:
+            register_secret(self.webhook_url)
 
         # Logger privado, fuera del registro global de logging. Con
         # getLogger(name) todas las instancias con el mismo nombre compartían
@@ -75,9 +96,10 @@ class WorkflowLogger:
         console_handler = logging.StreamHandler()
         console_handler.setLevel(level)
 
-        formatter = logging.Formatter(
+        formatter = _RedactingFormatter(
             fmt="%(asctime)s | %(levelname)s | %(name)s | %(message)s",
             datefmt="%Y-%m-%d %H:%M:%S",
+            webhook_url=self.webhook_url,
         )
 
         console_handler.setFormatter(formatter)
@@ -108,15 +130,15 @@ class WorkflowLogger:
 
     def debug(self, message: str) -> None:
         if self.active:
-            self.logger.debug(message)
+            self.logger.debug(redact_secrets(message, extra_secrets=(self.webhook_url,)))
 
     def info(self, message: str) -> None:
         if self.active:
-            self.logger.info(message)
+            self.logger.info(redact_secrets(message, extra_secrets=(self.webhook_url,)))
 
     def warning(self, message: str) -> None:
         if self.active:
-            self.logger.warning(message)
+            self.logger.warning(redact_secrets(message, extra_secrets=(self.webhook_url,)))
 
     def error(
         self,
@@ -125,7 +147,10 @@ class WorkflowLogger:
         exc_info: bool = False,
     ) -> None:
         if self.active:
-            self.logger.error(message, exc_info=exc_info)
+            self.logger.error(
+                redact_secrets(message, extra_secrets=(self.webhook_url,)),
+                exc_info=exc_info,
+            )
 
     def critical(
         self,
@@ -145,11 +170,12 @@ class WorkflowLogger:
                 workflow_name de la instancia. Mantiene la firma de
                 Verbose.critical para que las clases existentes funcionen.
         """
+        safe_message = redact_secrets(message, extra_secrets=(self.webhook_url,))
         if self.active:
-            self.logger.critical(message, exc_info=exc_info)
+            self.logger.critical(safe_message, exc_info=exc_info)
 
         if self.alerts_enabled and send_alert:
-            self._send_alert(message, current_workflow_name)
+            self._send_alert(safe_message, current_workflow_name)
 
     def _send_alert(
         self, message: str, workflow_name: Optional[str] = None
@@ -160,8 +186,9 @@ class WorkflowLogger:
             )
             return
 
+        safe_message = redact_secrets(message, extra_secrets=(self.webhook_url,))
         payload = {
-            "message": f"[{workflow_name or self.workflow_name}] {message}",
+            "message": f"[{workflow_name or self.workflow_name}] {safe_message}",
         }
 
         try:
@@ -178,6 +205,6 @@ class WorkflowLogger:
         except requests.RequestException as error:
             self.logger.error(
                 "No se pudo enviar la alerta crítica: %s",
-                error,
+                redact_secrets(error, extra_secrets=(self.webhook_url,)),
                 exc_info=True,
             )

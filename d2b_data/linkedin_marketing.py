@@ -15,6 +15,8 @@ from urllib.parse import quote
 from typing import Optional
 import logging
 
+from d2b_data.redaction import register_secret
+
 
 class QuotaExhaustedError(Exception):
     """Raised when LinkedIn returns 429 due to daily quota exhaustion.
@@ -114,7 +116,10 @@ class LinkedinMarketing:
             self.logger.critical("Token file is missing 'access_token' field.")
             return None
 
-        self.token = data["access_token"]
+        raw_token = data["access_token"]
+        register_secret(raw_token)
+        self.token = raw_token.strip() if isinstance(raw_token, str) else raw_token
+        register_secret(self.token)
         return data
 
     def _set_headers(self) -> None:
@@ -123,6 +128,11 @@ class LinkedinMarketing:
             self.headers = None
             self.logger.critical("Cannot set headers: access token is missing.")
             return
+
+        if isinstance(self.token, str):
+            register_secret(self.token)
+            self.token = self.token.strip()
+            register_secret(self.token)
 
         self.headers = {
             "Authorization": f"Bearer {self.token}",

@@ -24,6 +24,7 @@ from urllib.parse import parse_qsl, urlsplit
 import requests
 
 from d2b_data.load_result import ExtractionError
+from d2b_data.redaction import register_secret
 
 GRAPH_API_VERSION = "v25.0"
 GRAPH_HOST = "https://graph.facebook.com"
@@ -157,6 +158,10 @@ class MetaGraphClient:
                 is used when None.
             api_version: Graph API version, e.g. 'v25.0'.
         """
+        if isinstance(access_token, str):
+            register_secret(access_token)
+            access_token = access_token.strip()
+            register_secret(access_token)
         self._access_token = access_token
         self.api_version = api_version
         self.base_url = f"{GRAPH_HOST}/{api_version}"

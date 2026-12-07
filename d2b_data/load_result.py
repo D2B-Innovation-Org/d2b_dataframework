@@ -24,6 +24,7 @@ from enum import Enum
 from typing import Any, Callable, Optional, TypeVar
 
 from d2b_data.load_guard import STATUS_ERROR, STATUS_OK
+from d2b_data.redaction import redact_secrets
 
 
 T = TypeVar("T")
@@ -91,7 +92,7 @@ class ExtractionError(RuntimeError):
             status_code: Código HTTP equivalente.
             api_code: Código propio de la API de origen.
         """
-        super().__init__(message)
+        super().__init__(redact_secrets(message))
         self.status_code = status_code
         self.api_code = api_code
 
@@ -203,7 +204,7 @@ def call_with_retries(
             if logger is not None:
                 logger.warning(
                     f"load_result | error transitorio (intento {attempt} de "
-                    f"{attempts}), se reintenta en {wait:.1f}s: {error}"
+                    f"{attempts}), se reintenta en {wait:.1f}s: {redact_secrets(error)}"
                 )
             wait_for(wait)
 
@@ -241,7 +242,7 @@ class AccountResult:
             El tipo de error, para que la función decida si corta la cuenta.
         """
         kind = classify_error(error)
-        self.error = f"{type(error).__name__}: {error}"[:1000]
+        self.error = redact_secrets(f"{type(error).__name__}: {error}")[:1000]
         self.error_kind = kind
         return kind
 
