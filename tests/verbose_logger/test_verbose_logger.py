@@ -103,3 +103,17 @@ def test_no_webhook_in_source():
     source = inspect.getsource(module)
     assert "http" not in source
     assert "requests" not in source
+
+
+def test_log_and_critical_redact_secrets(monkeypatch, capsys):
+    """Verbose.log and Verbose.critical redact sensitive tokens before printing."""
+    secret = "verbose_secret_token_123456"
+    monkeypatch.setenv("TIKTOK_ADS_TOKEN", secret)
+
+    v = Verbose(workflow_name="wf-sec")
+    v.log(f"header value: '{secret}'")
+    v.critical(f"falló con {secret}")
+
+    out = capsys.readouterr().out
+    assert secret not in out
+    assert "[REDACTED]" in out

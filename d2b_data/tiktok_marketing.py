@@ -9,6 +9,7 @@ import pandas as pd
 import requests
 
 from d2b_data.load_result import ExtractionError
+from d2b_data.redaction import redact_secrets, register_secret
 from d2b_data.verbose_logger import Verbose
 
 # Campos por defecto de get_ads. tiktok_item_id e identity_id identifican el post
@@ -148,19 +149,39 @@ class TikTokMarketing:
                     "Token file is missing required fields (app_id, secret, access_token)"
                 )
                 return None
+            raw_secret = token_data.get("secret")
+            raw_token = token_data.get("access_token")
             self.app_id = token_data.get("app_id")
-            self.secret = token_data.get("secret")
-            self.token = token_data.get("access_token")
+            self.secret = raw_secret.strip() if isinstance(raw_secret, str) else raw_secret
+            self.token = raw_token.strip() if isinstance(raw_token, str) else raw_token
+            register_secret(raw_secret)
+            register_secret(raw_token)
             return token_data
         except Exception as e:
-            self.verbose.log(f"Error loading token from file: {e}")
+            self.verbose.log(f"Error loading token from file: {redact_secrets(e)}")
             return None
+
+    def _sanitize_headers(self) -> None:
+        """Limpia espacios/saltos en Access-Token y registra secretos antes de enviar HTTP."""
+        if isinstance(self.secret, str):
+            register_secret(self.secret)
+        if isinstance(self.token, str):
+            register_secret(self.token)
+            self.token = self.token.strip()
+            register_secret(self.token)
+        header_token = self.headers.get("Access-Token")
+        if isinstance(header_token, str):
+            register_secret(header_token)
+            cleaned = header_token.strip()
+            register_secret(cleaned)
+            self.headers["Access-Token"] = cleaned
 
     def _token_test_connection(self) -> bool:
         """
         Validates the token against the API.
         """
         url = f"{self.endpoint_base}oauth2/advertiser/get/"
+        self._sanitize_headers()
         if not self.app_id or not self.secret or not self.token:
             return False
 
@@ -177,8 +198,15 @@ class TikTokMarketing:
             )
             connection_test_response_json = connection_test_response.json()
             return connection_test_response_json.get("code") == 0
+        except requests.exceptions.InvalidHeader:
+            self.verbose.log(
+                "Error during connection test: invalid HTTP header "
+                "(check Access-Token formatting)"
+            )
+            return False
         except Exception as e:
-            self.verbose.log(f"Error during connection test: {e}")
+            safe_error = redact_secrets(e, extra_secrets=(self.token, self.secret))
+            self.verbose.log(f"Error during connection test: {safe_error}")
             return False
 
     def _get_report_raw(self, params: dict, max_retries: int = 5):
@@ -192,6 +220,7 @@ class TikTokMarketing:
         On None, self.last_error holds a TikTokMarketingError with the details.
         """
         url = f"{self.endpoint_base}{endpoint}"
+        self._sanitize_headers()
         self.last_error = None
         for attempt in range(max_retries):
             try:
@@ -226,12 +255,29 @@ class TikTokMarketing:
 
                 return data
 
+            except requests.exceptions.InvalidHeader:
+                msg = (
+                    "TikTok request failed: invalid HTTP header "
+                    "(check Access-Token formatting)"
+                )
+                self.verbose.log(msg)
+                self.last_error = TikTokMarketingError(msg, status_code=None)
+                return None
+
             except Exception as e:
-                self.verbose.log(f"Request failed: {e}")
+                safe_error = redact_secrets(
+                    e,
+                    extra_secrets=(
+                        self.token,
+                        self.secret,
+                        self.headers.get("Access-Token"),
+                    ),
+                )
+                self.verbose.log(f"Request failed: {safe_error}")
                 http_response = getattr(e, "response", None)
                 status_code = getattr(http_response, "status_code", None)
                 self.last_error = TikTokMarketingError(
-                    f"TikTok request failed: {e}", status_code=status_code
+                    f"TikTok request failed: {safe_error}", status_code=status_code
                 )
                 return None
         return None

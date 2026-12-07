@@ -590,3 +590,49 @@ def test_get_report_dataframe_raises_detailed_error(tiktok, mocker):
         )
     assert isinstance(caught.value, RuntimeError)
     assert "No permission" in str(caught.value)
+
+
+def test_get_raw_strips_trailing_newline_from_access_token_header(tiktok_no_file, mocker):
+    """A token with trailing whitespace/newline is stripped before calling requests.get."""
+    tiktok_no_file.token = "clean_token_value_1234\n"
+    tiktok_no_file.headers["Access-Token"] = "clean_token_value_1234\n"
+
+    fake_response = MagicMock()
+    fake_response.status_code = 200
+    fake_response.json.return_value = {"code": 0, "data": {"list": []}}
+    get_mock = mocker.patch(
+        "d2b_data.tiktok_marketing.requests.get", return_value=fake_response
+    )
+
+    result = tiktok_no_file._get_report_raw(params={})
+
+    assert result == {"code": 0, "data": {"list": []}}
+    assert tiktok_no_file.headers["Access-Token"] == "clean_token_value_1234"
+    assert tiktok_no_file.token == "clean_token_value_1234"
+    assert get_mock.call_args.kwargs["headers"]["Access-Token"] == "clean_token_value_1234"
+
+
+def test_get_raw_invalid_header_never_leaks_token(tiktok_no_file, mocker, capsys):
+    """InvalidHeader (e.g. embedded newline) does not leak the token anywhere."""
+    import requests
+
+    bad_token = "secret_mid_part_a\nsecret_mid_part_b"
+    tiktok_no_file.token = bad_token
+    tiktok_no_file.headers["Access-Token"] = bad_token
+
+    mocker.patch(
+        "d2b_data.tiktok_marketing.requests.get",
+        side_effect=requests.exceptions.InvalidHeader(
+            f"Invalid return character in header value: {bad_token!r}"
+        ),
+    )
+
+    result = tiktok_no_file._get_report_raw(params={})
+    out = capsys.readouterr().out
+
+    assert result is None
+    assert tiktok_no_file.last_error is not None
+    assert "secret_mid_part_a" not in str(tiktok_no_file.last_error)
+    assert "secret_mid_part_b" not in str(tiktok_no_file.last_error)
+    assert "secret_mid_part_a" not in out
+    assert "invalid HTTP header" in str(tiktok_no_file.last_error)

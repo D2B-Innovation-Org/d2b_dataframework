@@ -312,3 +312,35 @@ class TestLoadReport:
         report.finish()
         text = logger.critical.call_args.args[0]
         assert "y 3 cuentas más" in text
+
+
+def test_redacts_secrets_across_extraction_error_account_result_and_retries(monkeypatch):
+    """ExtractionError, AccountResult.fail, LoadReport and call_with_retries redact secrets."""
+    secret = "tiktok_secret_token_abcdef123456"
+    monkeypatch.setenv("TIKTOK_ADS_TOKEN", secret)
+
+    err = ExtractionError(f"bad header: '{secret}'", status_code=401)
+    assert secret not in str(err)
+    assert "[REDACTED]" in str(err)
+
+    report, logger = _report()
+    acc = report.account("7289151914388865025")
+    acc.fail(RuntimeError(f"Invalid header value: '{secret}'"))
+    assert secret not in (acc.error or "")
+    assert secret not in (acc.guard_error or "")
+
+    report.finish()
+    alert_text = logger.critical.call_args.args[0]
+    assert secret not in alert_text
+
+    retry_logger = MagicMock()
+    attempts = {"n": 0}
+
+    def flaky():
+        attempts["n"] += 1
+        if attempts["n"] == 1:
+            raise TimeoutError(f"timeout with Bearer {secret}")
+        return "ok"
+
+    assert call_with_retries(flaky, attempts=2, logger=retry_logger, sleep=lambda _: None) == "ok"
+    assert secret not in retry_logger.warning.call_args.args[0]

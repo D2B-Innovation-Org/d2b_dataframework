@@ -30,6 +30,7 @@ from typing import Any, Optional
 
 import pandas as pd
 import requests
+from d2b_data.redaction import redact_secrets, register_secret
 from d2b_data.workflow_logger import resolve_logger
 
 API_BASE = "https://business-api.tiktok.com/open_api/v1.3/"
@@ -237,7 +238,10 @@ class TikTokOrganic:
             self.logger.log(f"Token file is missing fields: {missing}.")
             return None
 
-        self.token = data["access_token"]
+        raw_token = data["access_token"]
+        register_secret(raw_token)
+        self.token = raw_token.strip() if isinstance(raw_token, str) else raw_token
+        register_secret(self.token)
         self.open_id = data["open_id"]
         return data
 
@@ -275,7 +279,9 @@ class TikTokOrganic:
             resp.raise_for_status()
             body = resp.json()
         except (requests.exceptions.RequestException, ValueError) as exc:
-            self.logger.critical(f"TikTok token refresh failed: {exc}")
+            self.logger.critical(
+                f"TikTok token refresh failed: {redact_secrets(exc, extra_secrets=(client_secret, data.get('refresh_token')))}"
+            )
             return False
 
         new = body.get("data") or {}
@@ -291,7 +297,10 @@ class TikTokOrganic:
         with open(self.token_path, "w") as fh:
             json.dump(merged, fh)
 
-        self.token = merged["access_token"]
+        raw_token = merged["access_token"]
+        register_secret(raw_token)
+        self.token = raw_token.strip() if isinstance(raw_token, str) else raw_token
+        register_secret(self.token)
         self.open_id = merged["open_id"]
         self.logger.log("TikTok access token refreshed and saved.")
         return True
@@ -324,6 +333,11 @@ class TikTokOrganic:
         """
         if not self.token or not self.open_id:
             raise RuntimeError("TikTok token not loaded. Authenticate first.")
+
+        if isinstance(self.token, str):
+            register_secret(self.token)
+            self.token = self.token.strip()
+            register_secret(self.token)
 
         query = {"business_id": self.open_id}
         for key, value in params.items():

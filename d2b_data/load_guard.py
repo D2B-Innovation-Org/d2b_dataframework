@@ -16,6 +16,8 @@ from zoneinfo import ZoneInfo
 
 from google.cloud import bigquery
 
+from d2b_data.redaction import redact_secrets
+
 
 DEFAULT_TABLE_ID = "d2b-data-management.ops.load_log"
 DEFAULT_TIMEZONE = "America/Santiago"
@@ -178,7 +180,7 @@ class LoadGuard:
         except Exception as error:
             self.logger.warning(
                 f"load_guard | no se pudo leer {self.table_id}, "
-                f"se carga igual: {error}"
+                f"se carga igual: {redact_secrets(error)}"
             )
             return False
 
@@ -236,6 +238,7 @@ class LoadGuard:
         if status not in (STATUS_OK, STATUS_ERROR):
             raise ValueError(f"status inválido: {status}")
 
+        safe_error = redact_secrets(error) if error is not None else None
         loaded_at = now if now is not None else datetime.now(timezone.utc)
         row = {
             "loaded_at": loaded_at.astimezone(timezone.utc).isoformat(),
@@ -247,18 +250,18 @@ class LoadGuard:
             "date_until": date_until.isoformat(),
             "rows": int(rows),
             "status": status,
-            "error": error,
+            "error": safe_error,
         }
 
         try:
             insert_errors = self.client.insert_rows_json(self.table_id, [row])
         except Exception as insert_exception:
-            insert_errors = [str(insert_exception)]
+            insert_errors = [redact_secrets(insert_exception)]
 
         if insert_errors:
             self.logger.warning(
                 f"load_guard | no se pudo registrar la carga de "
-                f"{row['account']} en {self.table_id}: {insert_errors}"
+                f"{row['account']} en {self.table_id}: {redact_secrets(insert_errors)}"
             )
             return False
         return True

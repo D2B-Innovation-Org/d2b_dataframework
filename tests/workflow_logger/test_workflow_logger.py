@@ -316,3 +316,48 @@ def test_resolve_logger_none_when_neither_given():
     from d2b_data.workflow_logger import resolve_logger
 
     assert resolve_logger(None, None, "X") is None
+
+
+# --------------------------------------------------------------------- #
+# Sanitización de secretos en logs, tracebacks y alertas
+# --------------------------------------------------------------------- #
+def test_logger_redacts_secrets_in_logs_tracebacks_and_alerts(
+    monkeypatch, mocker, capsys
+):
+    """Secrets are redacted from stdout/Cloud Logging, tracebacks, and webhook alerts."""
+    secret = "super_secret_hex_token_99887766"
+    webhook = "https://hooks.example.com/services/T1/B1/secret_hook_xyz"
+    monkeypatch.setenv("TIKTOK_ADS_TOKEN", secret)
+
+    post = mocker.patch("d2b_data.workflow_logger.requests.post")
+    wf = build("wf-redact", webhook_url=webhook)
+
+    try:
+        raise ValueError(f"boom with {secret}")
+    except ValueError:
+        wf.critical(f"falló con {secret}", exc_info=True)
+
+    err_stream = capsys.readouterr().err
+    assert secret not in err_stream
+    assert "[REDACTED]" in err_stream
+
+    sent_msg = post.call_args.kwargs["json"]["message"]
+    assert secret not in sent_msg
+    assert "[REDACTED]" in sent_msg
+
+
+def test_failed_webhook_alert_redacts_webhook_url(mocker, caplog, capsys):
+    """If requests.post fails with the webhook URL in the exception, it is redacted."""
+    webhook = "https://hooks.example.com/services/T1/B1/private_hook_999"
+    mocker.patch(
+        "d2b_data.workflow_logger.requests.post",
+        side_effect=requests.ConnectionError(f"failed posting to {webhook}"),
+    )
+
+    wf = build("wf-hook-leak", webhook_url=webhook)
+    with capture(wf, caplog):
+        wf.critical("error normal")
+
+    err_stream = capsys.readouterr().err
+    assert webhook not in err_stream
+    assert all(webhook not in r.getMessage() for r in caplog.records)
