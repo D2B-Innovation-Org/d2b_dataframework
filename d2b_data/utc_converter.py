@@ -16,17 +16,21 @@ class UTCConverter:
     }
 
     @staticmethod
+    def _get_timezone(region: str) -> ZoneInfo:
+        """Resuelve la zona horaria IANA para la región indicada (default: Chile)."""
+        tz_name = UTCConverter.REGIONS.get(region.lower(), "America/Santiago")
+        return ZoneInfo(tz_name)
+
+    @staticmethod
     def get_now(region: str = "chile") -> str:
         """Obtiene el momento actual de la región y lo convierte a UTC string ISO"""
-        tz_name = UTCConverter.REGIONS.get(region.lower(), "America/Santiago")
-        dt_local = datetime.now(ZoneInfo(tz_name))
+        dt_local = datetime.now(UTCConverter._get_timezone(region))
         return dt_local.astimezone(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
 
     @staticmethod
     def get_yesterday(region: str = "chile") -> str:
         """Retorna la fecha de ayer de la región como string simple (YYYY-MM-DD)"""
-        tz_name = UTCConverter.REGIONS.get(region.lower(), "America/Santiago")
-        tz = ZoneInfo(tz_name)
+        tz = UTCConverter._get_timezone(region)
         yesterday_date = datetime.now(tz).date() - timedelta(days=1)
         return yesterday_date.strftime('%Y-%m-%d')
 
@@ -38,8 +42,7 @@ class UTCConverter:
         - mode='start' -> fuerza 00:00:00 local del país.
         - mode='end' -> fuerza 23:59:59 local del país.
         """
-        tz_name = UTCConverter.REGIONS.get(region.lower(), "America/Santiago")
-        tz = ZoneInfo(tz_name)
+        tz = UTCConverter._get_timezone(region)
 
         try:
             # 1. Parseo inicial
