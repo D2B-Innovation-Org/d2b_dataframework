@@ -361,3 +361,96 @@ def test_failed_webhook_alert_redacts_webhook_url(mocker, caplog, capsys):
     err_stream = capsys.readouterr().err
     assert webhook not in err_stream
     assert all(webhook not in r.getMessage() for r in caplog.records)
+
+
+# --------------------------------------------------------------------- #
+# JSON estructurado en Cloud Run
+# --------------------------------------------------------------------- #
+@pytest.mark.parametrize("env_var", ["K_SERVICE", "FUNCTION_TARGET", "CLOUD_RUN_JOB"])
+def test_cloud_run_env_enables_structured_json_automatically(monkeypatch, capsys, env_var):
+    """Cloud Run runtime env vars activate single-line JSON output with severity."""
+    import json
+
+    monkeypatch.delenv("D2B_STRUCTURED_LOGS", raising=False)
+    monkeypatch.setenv(env_var, "llm-analytics")
+
+    wf = build("llm-analytics | Claro", alerts_enabled=False)
+    assert wf.structured is True
+
+    wf.error("Anthropic API request failed: 429")
+    raw_line = capsys.readouterr().err.strip()
+    assert "\n" not in raw_line
+
+    parsed = json.loads(raw_line)
+    assert parsed["severity"] == "ERROR"
+    assert parsed["workflow_name"] == "llm-analytics | Claro"
+    assert parsed["logger"] == "WorkflowLogger"
+    assert "| ERROR | llm-analytics | Claro | Anthropic API request failed: 429" in parsed["message"]
+
+
+def test_structured_logs_env_override_controls_mode(monkeypatch):
+    """D2B_STRUCTURED_LOGS overrides K_SERVICE detection in both directions."""
+    monkeypatch.setenv("K_SERVICE", "svc")
+    monkeypatch.setenv("D2B_STRUCTURED_LOGS", "0")
+    assert build("wf-off").structured is False
+
+    monkeypatch.delenv("K_SERVICE", raising=False)
+    monkeypatch.setenv("D2B_STRUCTURED_LOGS", "true")
+    assert build("wf-on").structured is True
+
+
+def test_structured_json_keeps_multiline_traceback_in_single_line_and_redacts(
+    monkeypatch, capsys
+):
+    """Tracebacks stay inside one JSON line and redact secrets in message and extra fields."""
+    import json
+
+    secret = "ya29.a0AfH6SMB_super_secret_oauth_token_123456"
+    wf = build(
+        "llm-analytics | VTR",
+        alerts_enabled=False,
+        structured=True,
+        context={"client": "VTR"},
+    )
+    wf.set_context(auth_hint=f"Bearer {secret}")
+
+    try:
+        raise RuntimeError(f"upstream failed with {secret}")
+    except RuntimeError:
+        wf.critical(
+            "Error en fase IA",
+            exc_info=True,
+            extra={"llm_model": "claude-sonnet-5-5"},
+        )
+
+    lines = [line for line in capsys.readouterr().err.splitlines() if line.strip()]
+    assert len(lines) == 1
+
+    parsed = json.loads(lines[0])
+    assert parsed["severity"] == "CRITICAL"
+    assert parsed["client"] == "VTR"
+    assert parsed["llm_model"] == "claude-sonnet-5-5"
+    assert secret not in lines[0]
+    assert "[REDACTED]" in parsed["message"]
+    assert "[REDACTED]" in parsed["auth_hint"]
+    assert "RuntimeError" in parsed["message"]
+
+
+def test_structured_context_is_isolated_between_instances(capsys):
+    """Context fields on one WorkflowLogger never leak to another instance."""
+    import json
+
+    first = build("wf-ctx", structured=True, alerts_enabled=False)
+    first.set_context(client="Claro", temp="borrar")
+    first.set_context(temp=None)
+
+    second = build("wf-ctx", structured=True, alerts_enabled=False)
+
+    first.info("uno")
+    second.info("dos")
+
+    lines = [json.loads(line) for line in capsys.readouterr().err.splitlines() if line.strip()]
+    assert lines[0]["client"] == "Claro"
+    assert "temp" not in lines[0]
+    assert "client" not in lines[1]
+
